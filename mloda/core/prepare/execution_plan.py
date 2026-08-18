@@ -83,6 +83,13 @@ class AppendOrUnionSides(NamedTuple):
     right_uuid: UUID
 
 
+class _JoinServedParent(NamedTuple):
+    """Stand-in for a parent delivered by a JoinStep (no TransformFrameworkStep is built for it), so it
+    can still be named in the missing-Links conflict error."""
+
+    from_feature_group: type[FeatureGroup]
+
+
 class ExecutionPlan:
     def __init__(
         self,
@@ -248,25 +255,44 @@ class ExecutionPlan:
 
     @staticmethod
     def _parents_linked_by_join(uuid_a: UUID, uuid_b: UUID, join_steps: set[JoinStep]) -> bool:
-        """Whether some planned JoinStep ties these two parents together on genuine opposite sides.
+        """Whether these two parents are tied together, directly or transitively, by planned
+        JoinSteps' genuine opposite sides.
 
-        ``required_uuids`` is excluded: it is the union of ALL parents of everything that consumes
-        the join (see ``run_link``'s ``join_step_required_uuids``), not just the join's own two
-        sides, so two unrelated parents can coincidentally both appear there.
+        ``required_uuids`` is excluded: it unions all parents of everything that consumes the join,
+        not just this join's two sides, so unrelated parents can coincidentally both appear there.
+
+        A logical side can span multiple uuids, and a hub feature group's uuids can appear in more
+        than one JoinStep's genuine side, so two sources off a shared hub are tied together only
+        transitively - hence walking the adjacency graph rather than checking one JoinStep at a time.
         """
+        if uuid_a == uuid_b:
+            return True
+
+        adjacency: dict[UUID, set[UUID]] = defaultdict(set)
         for js in join_steps:
-            a_dest, a_src = uuid_a in js.destination_framework_uuids, uuid_a in js.source_framework_uuids
-            b_dest, b_src = uuid_b in js.destination_framework_uuids, uuid_b in js.source_framework_uuids
-            if (a_dest and b_src) or (a_src and b_dest):
+            for dest_uuid in js.destination_framework_uuids:
+                adjacency[dest_uuid].update(js.source_framework_uuids)
+            for src_uuid in js.source_framework_uuids:
+                adjacency[src_uuid].update(js.destination_framework_uuids)
+
+        visited = {uuid_a}
+        frontier = {uuid_a}
+        while frontier:
+            frontier = set().union(*(adjacency[node] for node in frontier)) - visited
+            if uuid_b in frontier:
                 return True
+            visited |= frontier
         return False
 
     @staticmethod
     def _conflicting_transform_hops_error(
-        ep: FeatureGroupStep, first_hop: TransformFrameworkStep, second_hop: TransformFrameworkStep
+        ep: FeatureGroupStep,
+        first_hop: TransformFrameworkStep | _JoinServedParent,
+        second_hop: TransformFrameworkStep | _JoinServedParent,
     ) -> str:
         """A FeatureGroupStep can only bind one incoming framework hop; two distinct, unlinked
-        upstream instances is a missing-Link configuration problem, not a bug."""
+        upstream instances is a missing-Link configuration problem, not a bug. Either side may be a real
+        hop or a `_JoinServedParent`; both expose `from_feature_group`."""
         feature_name = format_feature_group_class(ep.feature_group)
         first_name = format_feature_group_class(first_hop.from_feature_group)
         second_name = format_feature_group_class(second_hop.from_feature_group)
@@ -489,23 +515,44 @@ Available join types:
                     member_parents = graph.parent_to_children_mapping.get(member_uuid, set())
                     parents |= member_parents - self.get_parent_parents(member_parents, graph)
 
-                # Every distinct hop this step binds, collected before any conflict is decided: whether
-                # a later hop links to an earlier one must not depend on the arbitrary (set-derived)
-                # order the parents are visited in, only on the final, complete set of hops this step
-                # actually binds. The conflict check itself runs once, after this loop.
-                bound_hops: list[tuple[TransformFrameworkStep, UUID]] = []
+                # Every distinct entry this step binds, collected before any conflict is decided: whether a
+                # later entry links to an earlier one must not depend on the arbitrary (set-derived) order
+                # the parents are visited in, only on the final, complete set this step actually binds. Two
+                # kinds of entry compete for the step's one binding: an explicit hop (a TransformFrameworkStep
+                # this step waits on) and a join-served parent (delivered pre-merged by a JoinStep, so no hop
+                # is built for it, see `continue` below - represented by a `_JoinServedParent` stand-in so it
+                # can still be named in the missing-Links conflict error). Both kinds are grouped by the SAME
+                # linkage test below (`_entries_linked`), so one grouping mechanism handles hop-vs-hop,
+                # hop-vs-join-served, and join-served-vs-join-served alike, instead of three separate
+                # special-cased checks. Explicit hops are grouped and checked first, on their own, exactly as
+                # if join-served parents did not exist: this keeps a pure hop-vs-hop conflict's error naming
+                # the same two (deterministic, set-order-independent) hops it always did, instead of an
+                # arbitrary pick among however many join-served groups also happen to be unlinked to them.
+                # Join-served parents are merged into that same grouping afterward, and checked again, to
+                # catch the cases a hops-only pass cannot see (all-join-served, or a join-served parent
+                # unlinked to the surviving hop group). This ordering means a join-served parent that would
+                # bridge two otherwise-unlinked explicit hops cannot do so: the hops-only pass above already
+                # raises before it gets the chance. Pre-existing on main, not introduced here.
+                bound_entries: list[tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]]] = []
+                join_served_entries: list[tuple[type[FeatureGroup], UUID, list[JoinStep]]] = []
+                seen_hop_uuids: set[UUID] = set()
 
                 for parent in parents:
-                    match = set()
                     parent_node_property = graph.get_nodes()[parent]
-
-                    for js in left_join_frameworks:
-                        found = js.matched(ep.compute_framework, parent_node_property.feature.uuid)
-                        if found:
-                            match.add(found)
-                            break
-                    if match:
+                    matching_join_steps = [
+                        js
+                        for js in left_join_frameworks
+                        if js.matched(ep.compute_framework, parent_node_property.feature.uuid)
+                    ]
+                    if matching_join_steps:
                         # parent is served by a join step; the expanded link token already orders the consumer
+                        # to run after it, so no explicit hop is built. It still competes for the step's one
+                        # binding, so it is grouped below (after the explicit hops); every JoinStep that
+                        # genuinely matches the parent is kept, not just the first found, so the grouping does
+                        # not depend on the arbitrary (set-derived) order JoinSteps are visited in.
+                        join_served_entries.append(
+                            (parent_node_property.feature_group_class, parent, matching_join_steps)
+                        )
                         continue
 
                     if ep.compute_framework != parent_node_property.feature.get_compute_framework():
@@ -523,8 +570,9 @@ Available join types:
                             new_execution_plan.append(new_tfs)
                             canonical_tfs = new_tfs
 
-                        if not any(hop.uuid == canonical_tfs.uuid for hop, _ in bound_hops):
-                            bound_hops.append((canonical_tfs, parent))
+                        if canonical_tfs.uuid not in seen_hop_uuids:
+                            seen_hop_uuids.add(canonical_tfs.uuid)
+                            bound_entries.append((canonical_tfs, parent, []))
 
                         # Records every parent the hop covers; they all share one owning step, so
                         # this doesn't change the scheduling gate.
@@ -536,33 +584,81 @@ Available join types:
 
                         need_to_upload_collector.add(parent)
 
-                # Group the distinct hops by transitive linkage (same source feature-group class, or
-                # tied together by a declared Link): a hop conflicts only with a group it links to
-                # neither by class nor by Link, not with every other hop individually. This also settles
-                # a hop whose own parent uuid never itself became a JoinStep's destination/source uuid
-                # (e.g. an off-framework sibling of the declared side the join actually used) as long as
-                # some other member of its group did; grouping every hop up front, rather than deciding
-                # per pair as each parent is visited, keeps the result independent of the (arbitrary,
-                # set-derived) order the parents were visited in.
-                hop_groups: list[list[tuple[TransformFrameworkStep, UUID]]] = []
-                for hop, hop_parent in bound_hops:
+                # Group every entry by transitive linkage: same source feature-group class, declared-side
+                # sharing via either entry's matching JoinSteps, or tied together by `_parents_linked_by_join`.
+                # An entry conflicts only with a group it links to by none of these, not with every other
+                # entry individually. This also settles an entry whose own parent uuid never itself became a
+                # JoinStep's destination/source uuid (e.g. an off-framework sibling of the declared side the
+                # join actually used) as long as some other member of its group did.
+                #
+                # Declared-side sharing is checked too, not just `_parents_linked_by_join`: under
+                # `is_valid_join_step`'s case-override a hop's parent can lose the JoinStep's own uuid to a
+                # same-role sibling (see `_case_override_beats_nearer_wrong_framework_left`) while still being
+                # a genuine side of that link. Only a join-served entry has any matching JoinSteps (an explicit
+                # hop's list is always empty), and each entry's matching JoinSteps are checked against the
+                # OTHER entry's class, so this also links two join-served entries whose parents sit on genuine
+                # opposite sides of each other's JoinStep. A parent can genuinely match more than one JoinStep
+                # (a hub joined separately to two different sides), so it is linked as long as ANY of its
+                # matching JoinSteps ties it in, not just an arbitrarily chosen one.
+                #
+                # Grouping every entry up front, rather than deciding per pair as each parent is visited,
+                # keeps the result independent of the (arbitrary, set-derived) order the parents were
+                # visited in.
+                def _entries_linked(
+                    entry_a: tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]],
+                    entry_b: tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]],
+                ) -> bool:
+                    hop_a, parent_a, matching_a = entry_a
+                    hop_b, parent_b, matching_b = entry_b
+                    if hop_a.from_feature_group is hop_b.from_feature_group:
+                        return True
+                    if any(
+                        issubclass(hop_b.from_feature_group, declared_side)
+                        for js in matching_a
+                        for declared_side in (js.link.left_feature_group, js.link.right_feature_group)
+                    ):
+                        return True
+                    if any(
+                        issubclass(hop_a.from_feature_group, declared_side)
+                        for js in matching_b
+                        for declared_side in (js.link.left_feature_group, js.link.right_feature_group)
+                    ):
+                        return True
+                    return self._parents_linked_by_join(parent_a, parent_b, left_join_frameworks)
+
+                def _add_to_groups(
+                    groups: list[list[tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]]]],
+                    entry: tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]],
+                ) -> None:
                     linked_groups = [
-                        group
-                        for group in hop_groups
-                        if any(
-                            member_hop.from_feature_group is hop.from_feature_group
-                            or self._parents_linked_by_join(member_parent, hop_parent, left_join_frameworks)
-                            for member_hop, member_parent in group
-                        )
+                        group for group in groups if any(_entries_linked(entry, member) for member in group)
                     ]
                     if linked_groups:
                         target_group = linked_groups[0]
-                        target_group.append((hop, hop_parent))
+                        target_group.append(entry)
                         for other_group in linked_groups[1:]:
                             target_group.extend(other_group)
-                            hop_groups.remove(other_group)
+                            groups.remove(other_group)
                     else:
-                        hop_groups.append([(hop, hop_parent)])
+                        groups.append([entry])
+
+                hop_groups: list[list[tuple[TransformFrameworkStep | _JoinServedParent, UUID, list[JoinStep]]]] = []
+                for entry in bound_entries:
+                    _add_to_groups(hop_groups, entry)
+
+                if len(hop_groups) > 1:
+                    raise ValueError(
+                        self._conflicting_transform_hops_error(ep, hop_groups[0][0][0], hop_groups[1][0][0])
+                    )
+
+                # Join-served parents still compete for the step's one binding (a linked pair contributes zero
+                # explicit hops, so a hops-only pass stays conflict-free even though only one source can bind
+                # at runtime), so they are merged into the very same groups now, using the identical linkage
+                # test, and checked again.
+                for served_feature_group, served_parent, matching_join_steps in join_served_entries:
+                    _add_to_groups(
+                        hop_groups, (_JoinServedParent(served_feature_group), served_parent, matching_join_steps)
+                    )
 
                 if len(hop_groups) > 1:
                     raise ValueError(
@@ -809,6 +905,8 @@ Available join types:
             right_uuids = frozenset({sides.right_uuid})
             # Append/union gates only on its own two feature uuids, not on the general required_uuids.
             join_step_required_uuids = {sides.left_uuid, sides.right_uuid}
+            # Already an exact singleton per side, nothing to narrow.
+            join_uuids_left, join_uuids_right = left_uuids, right_uuids
         else:
             side = JoinSide.RIGHT if swap_sides else JoinSide.LEFT
             destination = frozenset(destination_framework_uuids)
@@ -834,9 +932,30 @@ Available join types:
                 # The step's own sets, so a record never names parents outside its destination/source
                 # claim. A same-framework self link lands here too, since its declared sides are then
                 # identical; a cross-framework self link (parents split across two frameworks) instead
-                # takes the branch above, like any other multi-framework declared side.
+                # takes the branch above, like any other multi-framework declared side. left_uuids/right_uuids
+                # stay framework-broad here (record.left/record.right tolerate that already); join_uuids_left/
+                # right below is narrowed independently, regardless of which branch ran.
                 left_uuids, right_uuids = resolved_left, resolved_right
             join_step_required_uuids = required_uuids
+
+            # join_uuids_left/right feed destination_uuids/source_uuids below and must only ever name genuine
+            # declared-side members, whichever of the three branches above ran. A bucket may legitimately hold
+            # a member of *either* declared side (the same coincidence left_uuids/right_uuids already tolerate),
+            # so both sides' uuids - unioned, and widened to any inheritance distance so a nearer, wrong-framework
+            # sibling can't hide a farther, correct one - are the qualifying set; only a parent that is a
+            # declared-side member of neither side is excluded. This is the fix for the final (fallback) branch,
+            # whose left_uuids/right_uuids are not declared-side-narrowed and would otherwise leak such a parent.
+            declared_side_uuids = split.left_uuids_any_distance | split.right_uuids_any_distance
+            join_uuids_left = resolved_left & declared_side_uuids
+            join_uuids_right = resolved_right & declared_side_uuids
+
+        # JoinStep.matched() and the missing-Links conflict check (add_tfs) treat any uuid in
+        # destination_uuids/source_uuids as genuinely served, so they must carry declared-side-narrowed uuids,
+        # not the raw destination_framework_uuids/source_framework_uuids (a framework filter, not a side
+        # filter) - uncorrected, those leak an unrelated, unlinked parent into the join's claimed sides.
+        destination_uuids, source_uuids = (
+            (join_uuids_right, join_uuids_left) if side is JoinSide.RIGHT else (join_uuids_left, join_uuids_right)
+        )
 
         record = ResolvedJoin(
             link_uuid=link.uuid,
@@ -848,8 +967,8 @@ Available join types:
                 link.right_feature_group, link.right_index, right_uuids, self.declared_frameworks
             ),
             destination_side=side,
-            destination_uuids=frozenset(destination_framework_uuids),
-            source_uuids=frozenset(source_framework_uuids),
+            destination_uuids=frozenset(destination_uuids),
+            source_uuids=frozenset(source_uuids),
             destination_framework=destination_framework,
             source_framework=source_framework,
             consumers=frozenset(children_uuids),
